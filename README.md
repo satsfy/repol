@@ -129,14 +129,3 @@ reseals and commits the vault for you, so the encrypted snapshot follows along.
 
 `age` and `age-keygen` on PATH (or `/usr/bin/`). On NixOS they come from the
 `age` package now in `modules/workstation.nix`.
-
-## legacy/
-
-The old GPG-based `crypt` + `secure-commit` flow lives in `legacy/`, kept for
-reference only. It is superseded by `repol` and not in use. The serverD copy
-under `servers/serverD/nixos/ubuntu-setup/` is a separate matter and untouched.
-
-`legacy/repol-nested` is the original `repol` design, also superseded. It put
-the plaintext in a child `repo/` dir under an outer wrapper repo (the outer repo
-held the blob and ignored `repo/`). The current `repol` inverts this: you work
-in the project root and the blob lives in `.repol/`. Kept for reference only.
