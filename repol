@@ -1,0 +1,525 @@
+#!/usr/bin/env bash
+
+# repol - mirror your working tree into one encrypted file, versioned locally.
+#
+# FLAT topology. You work DIRECTLY in the project root (your real repo, with its
+# real remote). The encrypted snapshot and its own local-only git live tucked in
+# a .repol/ subdir that your project's .gitignore excludes:
+#
+#   yourproject/                 <- your real repo, you edit files here
+#     .git/        <- REAL history, REAL remote (github, etc.)
+#     .gitignore   <- your ignores + a line ignoring /.repol/
+#     **/*         <- your content
+#     .repol/                    <- the vault (ignored by your real repo)
+#       .git/      <- OUTER repo: tracks ONLY repo.repol, has NO remote
+#       repo.repol <- encrypted tar of the project root EXCEPT .repol/
+#       key.age    <- the age key, passphrase-wrapped (committable)
+#       pub        <- the public key (not secret)
+#
+# So repo.repol is an encrypted MIRROR of your live tree, INCLUDING your real
+# .git. The .repol/ git repo's whole job is to version that blob offline; it
+# never gets a remote, so the ciphertext is the only thing that could be pushed,
+# and only if YOU give .repol/ a remote deliberately.
+#
+# Sealing and committing are DECOUPLED on purpose:
+#   - `repol seal`   rebuilds repo.repol from the live tree. Touches nothing else.
+#   - `repol commit` commits repo.repol AS IT IS ON DISK. Does not seal.
+# Nothing auto-seals. If you commit without sealing, you commit the prior blob.
+#
+# Crypto (passphrase-wrapped keyfile), unchanged from the nested design:
+#   - A per-repo age X25519 identity is generated at init and stored ENCRYPTED
+#     under your passphrase as .repol/key.age (a standard age scrypt file).
+#   - The matching PUBLIC key is cached in .repol/pub. A public key is not secret.
+#   - SEALING (-e) encrypts to the public key: no passphrase, no prompt.
+#   - UNLOCKING (-d) needs the private key, so it decrypts key.age with your
+#     passphrase (age prompts once on the tty), uses it, then removes the
+#     plaintext key. The decrypted key is written only to RAM-backed tmpfs
+#     (/dev/shm or /run/user/$UID), never to disk.
+#
+# Usage:
+#   repol init                 turn the current dir into a repol vault (sets pass)
+#   repol -e|seal              rebuild .repol/repo.repol from the live tree
+#   repol commit [-m msg]      commit repo.repol in .repol/ (does NOT seal)
+#   repol -d|unlock [--force]  restore the tree from repo.repol over the root;
+#                              the fresh-machine / restore path (prompts once)
+#   repol status               blob freshness, vault git tip, ignore health
+#
+# Optional .repolignore at the project root: an EXCLUDE list for SEALING, with
+# gitignore SEMANTICS (anchoring, !negation, trailing-slash = dir) but read as the
+# ONLY ignore source. This is NOT your .gitignore: repol ignores .gitignore so the
+# vault can carry secrets and nested .git dirs (as plain files). Use .repolignore
+# to drop things that only churn (e.g. a live jj/git repo's working-copy and op
+# bookkeeping) so 'repol status' freshness stays meaningful. Absent => whole tree
+# (minus .repol/) is sealed.
+#
+#   repol git ...              run git INSIDE the vault, e.g.
+#                                repol git remote add origin <url>
+#                                repol git push -u origin master
+#   repol log [git-log args]   shorthand for 'repol git log'
+#   repol gitignore            ensure your project .gitignore ignores /.repol/
+#   repol hook install         install a pre-commit hook in your REAL repo that
+#                              reseals + commits the vault on each commit
+#   repol hook uninstall
+#
+# Conventions match the rest of crypt/: bash, set -euo pipefail, why-heavy.
+
+set -euo pipefail
+
+VAULT=".repol"
+BLOB="$VAULT/repo.repol"
+KEYAGE="$VAULT/key.age"
+PUBFILE="$VAULT/pub"
+# Optional per-project ignore for SEALING. Deliberately NOT your .gitignore: a
+# repol snapshot is meant to carry things git refuses to (secrets, nested .git
+# dirs as plain files, build output you still want mirrored). When this file
+# exists at the project root, seal honors it with full gitignore SEMANTICS
+# (anchoring, !negation, dir-only trailing slash) but reads ONLY this file, never
+# .gitignore / core.excludesFile / info/exclude. When absent, the whole tree
+# (minus the vault) is sealed, unchanged from before.
+REPOLIGNORE=".repolignore"
+
+die()  { echo "repol: $*" >&2; exit 1; }
+note() { echo "repol: $*" >&2; }
+
+find_age() {
+  command -v age >/dev/null 2>&1 && { command -v age; return; }
+  [ -x /usr/bin/age ] && { echo /usr/bin/age; return; }
+  die "'age' not found on PATH or at /usr/bin/age. Install it (nix: add 'age' to modules/workstation.nix)."
+}
+find_keygen() {
+  command -v age-keygen >/dev/null 2>&1 && { command -v age-keygen; return; }
+  [ -x /usr/bin/age-keygen ] && { echo /usr/bin/age-keygen; return; }
+  die "'age-keygen' not found."
+}
+AGE="$(find_age)"
+
+# Find the vault root by walking up from cwd until we see a .repol/ with a key in
+# it. Lets you run `repol seal` from any subdir of the project, like git does.
+# Echoes the absolute project root (the dir CONTAINING .repol/). Dies if none.
+find_root() {
+  local d; d="$(pwd -P)"
+  while [ "$d" != "/" ]; do
+    [ -f "$d/$PUBFILE" ] && { printf '%s' "$d"; return 0; }
+    d="$(dirname "$d")"
+  done
+  die "not inside a repol vault (no $VAULT/ with a key found above $(pwd)). Run 'repol init' first."
+}
+
+# Make a private temp dir for PLAINTEXT KEY MATERIAL, preferring RAM-backed
+# storage so the decrypted private key never touches disk (where it could be
+# recovered from unallocated blocks long after deletion). /dev/shm and
+# /run/user/$UID are tmpfs on Linux; fall back to $TMPDIR/tmp only if neither
+# exists, warning that the key will hit disk there.
+secure_tmpdir() {
+  local base d
+  for base in /dev/shm "/run/user/$(id -u)"; do
+    if [ -d "$base" ] && [ -w "$base" ]; then
+      d="$(mktemp -d "$base/repol.XXXXXX")" && { chmod 700 "$d"; printf '%s' "$d"; return 0; }
+    fi
+  done
+  note "WARNING: no tmpfs (/dev/shm, /run/user) available; the decrypted key will"
+  note "         briefly touch disk under ${TMPDIR:-/tmp} and is removed afterward."
+  d="$(mktemp -d)"; chmod 700 "$d"; printf '%s' "$d"
+}
+
+# Decrypt key.age -> a private temp file on tmpfs. Echoes the temp path; caller
+# removes the whole dir. age -d on a passphrase-encrypted file reads the
+# passphrase straight from the tty and prompts once.
+unlock_key_interactive() {
+  local keyage="$1" dir tmp; dir="$(secure_tmpdir)"; tmp="$dir/key.txt"
+  if ! "$AGE" -d -o "$tmp" "$keyage"; then
+    rm -rf "$dir"; die "could not decrypt $keyage (wrong passphrase?)"
+  fi
+  printf '%s' "$tmp"
+}
+
+# ---- gitignore (of the REAL repo) -----------------------------------------
+
+# The safety-critical property in the flat model is that the REAL repo ignores
+# .repol/, so the ciphertext vault never lands in your real history (and gets
+# pushed to your real remote). We GUARANTEE a $root/.gitignore exists and
+# literally contains the '/.repol/' rule. We key off the literal rule (not git's
+# check-ignore) so the file is created and the line is present even when there is
+# no git repo yet, or when a parent/global ignore would otherwise mask it.
+# Idempotent: never adds the rule twice.
+ensure_outer_ignore() {
+  local root="$1" gi="$root/.gitignore" rule="/$VAULT/"
+  # Already has the exact rule on its own line? Then we are done.
+  if [ -f "$gi" ] && grep -qxF "$rule" "$gi"; then
+    : # present, nothing to add
+  else
+    note "ensuring '$rule' in $gi so the vault stays out of your real repo"
+    # Create the file if missing; append the rule (with a leading blank line only
+    # when the file already has content, to avoid a stray blank in a new file).
+    [ -s "$gi" ] && printf '\n' >> "$gi"
+    printf '# repol vault: encrypted snapshot + its local-only git. Never commit it\n# to this (your real) repo; it has its own history under %s/.git.\n%s\n' \
+      "$VAULT" "$rule" >> "$gi"
+  fi
+  # Extra check when a real git repo is present: warn if a broader rule still
+  # un-ignores the vault despite our line. Informational only; the line is there.
+  if command -v git >/dev/null 2>&1 && git -C "$root" rev-parse --git-dir >/dev/null 2>&1; then
+    git -C "$root" check-ignore -q "$VAULT/probe" 2>/dev/null \
+      || note "WARNING: git still does not ignore $VAULT/ (a broader rule may override). Check $gi."
+  fi
+}
+
+# ---- subcommands -----------------------------------------------------------
+
+cmd_init() {
+  [ "$#" -eq 0 ] || die "init takes no args: cd into the dir you want to seal, then 'repol init'."
+  local root; root="$(pwd -P)"
+  [ -e "$VAULT" ] && die "$root already has a $VAULT/ (already a repol vault?)."
+
+  # Build the vault inside a temp staging dir, then move it into place in one
+  # step: a cancelled passphrase or any mid-way error leaves no half-built vault.
+  local kg stage keydir; kg="$(find_keygen)"
+  stage="$(mktemp -d)"; chmod 700 "$stage"
+  # The PLAINTEXT private key is generated in a separate RAM-backed dir so it
+  # never touches disk; only key.age and the public key reach the staging dir.
+  keydir="$(secure_tmpdir)"
+  trap 'rm -rf "$stage" "$keydir"' RETURN
+
+  "$kg" -o "$keydir/key.txt" 2>/dev/null
+  "$kg" -y "$keydir/key.txt" > "$stage/pub"
+  note "set a passphrase to protect this repo's key (age will ask twice):"
+  "$AGE" -p -o "$stage/key.age" "$keydir/key.txt"   # fail here => trap cleans up
+  rm -rf "$keydir"
+
+  # The vault's own git (local-only, versions just the blob). An inner .gitignore
+  # keeps any stray plaintext key out of the vault history; key.age is fine.
+  cat > "$stage/.gitignore" <<EOF
+# repol vault: commit the ciphertext and the wrapped key, nothing plaintext.
+key.txt
+*.tmp
+# local freshness cache (plaintext-tree hash); not history.
+.sealhash
+EOF
+  ( cd "$stage" && git init -q )
+
+  mv "$stage" "$VAULT"
+  trap - RETURN; rm -rf "$stage" 2>/dev/null || true
+
+  ensure_outer_ignore "$root"
+  note "initialized repol vault at $root/$VAULT"
+  note "you work directly here in $root. then: 'repol seal' to snapshot, 'repol commit -m ...' to version it."
+  note "first snapshot:"
+  do_seal "$root"
+}
+
+# Build the list of paths to seal, honoring $REPOLIGNORE with real gitignore
+# semantics, and print them NUL-separated (so newlines in filenames are safe).
+# Paths are emitted relative and './'-anchored to match tar -C "$root" .
+#
+# Why this shape: we want gitignore's exact matching (anchoring, !negation, **,
+# dir-only '/') WITHOUT honoring the project's real .gitignore, and we must still
+# descend INTO nested .git dirs to capture them as plain files. `git ls-files`
+# can't do this: it always treats any .git as a repo boundary and refuses to walk
+# it, and --exclude-standard would drag in the real .gitignore. So we split the
+# job: `find` does the walk (it has no .git blindness), and a SINGLE batched
+# `git check-ignore --stdin` decides ignore-status using ONLY $REPOLIGNORE,
+# wired in via an empty throwaway git-dir/work-tree whose core.excludesFile is
+# that file (an empty work-tree means git finds no in-tree .gitignore to read).
+# KEEP = everything walked MINUS what check-ignore reports as ignored.
+seal_filelist() {  # $1=root ; writes NUL-separated kept paths to stdout
+  local root="$1"
+  # Always-excluded internal paths, regardless of $REPOLIGNORE: the vault itself
+  # and any leftover restore-staging dir from an interrupted unlock.
+  local find_prune=( -path "./$VAULT" -o -path "./$VAULT/*" -o -path './.repol-restore.*' )
+
+  if [ ! -f "$root/$REPOLIGNORE" ]; then
+    # No ignore file: seal the whole tree (minus the always-excluded paths).
+    # find's readdir order is NOT stable run-to-run, which would make the tar
+    # member order (and thus the freshness hash in blob_freshness) differ every
+    # time and report STALE right after a good seal. Sort the list to a stable
+    # order so seal-hash and freshness-hash always agree. NUL throughout so odd
+    # filenames (spaces, newlines) survive.
+    ( cd "$root" && find . -mindepth 1 \( "${find_prune[@]}" \) -prune -o -print0 ) \
+      | LC_ALL=C sort -z
+    return
+  fi
+
+  # Throwaway git context whose ONLY ignore source is $REPOLIGNORE. The work-tree
+  # is an empty temp dir so git discovers no real .gitignore; check-ignore matches
+  # purely on the path string against our excludesFile.
+  local gd wt; gd="$(mktemp -d)"; wt="$(mktemp -d)"
+  git --git-dir="$gd" --work-tree="$wt" init -q 2>/dev/null
+
+  # Walk once; ask check-ignore once. CRUCIAL detail: a gitignore dir-rule like
+  # `foo/` only matches a path git KNOWS is a directory. check-ignore reads plain
+  # strings from --stdin and can't stat them, so a bare `foo` (how find prints it)
+  # would NOT match `foo/` and the dir node would survive even though its contents
+  # are excluded -- leaving an empty, still-churning dir entry. So we mark every
+  # directory with a trailing slash in what we hand check-ignore, making dir-rules
+  # match as gitignore intends. We keep a parallel slash-less list for tar (which
+  # wants plain paths) and map results back by line.
+  #
+  # We feed NL-separated paths to --stdin (git's batch mode is line-based; a
+  # literal newline in a filename would break it, an accepted edge case here).
+  # check-ignore --stdin echoes back only the IGNORED paths (verbatim, with our
+  # trailing slash), so we subtract them and emit the survivors NUL-sep for tar.
+  local all ign; all="$(mktemp)"; ign="$(mktemp)"
+  # %p\n for files, %p/\n for dirs -> the slash drives dir-rule matching above.
+  ( cd "$root" && find . -mindepth 1 \( "${find_prune[@]}" \) -prune -o \
+      -type d -printf '%p/\n' -o -printf '%p\n' ) \
+    | sed 's#^\./##' | LC_ALL=C sort > "$all"
+  git --git-dir="$gd" --work-tree="$wt" -C "$wt" \
+      -c core.excludesFile="$root/$REPOLIGNORE" \
+      check-ignore --stdin < "$all" 2>/dev/null | LC_ALL=C sort > "$ign" || true
+  # KEEP = all - ignored. Strip the dir-marking trailing slash, re-anchor to './',
+  # NUL-terminate for tar --null. (tar treats './foo' as the dir entry fine.)
+  LC_ALL=C comm -23 "$all" "$ign" | sed 's#/$##; s#^#./#' | tr '\n' '\0'
+
+  rm -rf "$gd" "$wt" "$all" "$ign"
+}
+
+# The single definition of WHAT gets sealed: a tar of the project root with the
+# vault excluded and $REPOLIGNORE honored. --numeric-owner keeps the local
+# uid->name map out of the archive. Both do_seal (to encrypt) and blob_freshness
+# (to hash) call this, so the cached freshness hash always describes exactly what
+# we last encrypted. We drive tar from an explicit file list (--null --files-from)
+# rather than letting tar walk, so the SAME keep-set is used whether or not a
+# $REPOLIGNORE is present, and tar never re-descends into something we excluded.
+tar_tree() {
+  local root="$1"
+  # --no-recursion: the file list is already the complete, fully-expanded set of
+  # entries (find emitted every dir and file); without it tar would re-walk each
+  # listed directory and pull back ignored children. Parent dirs are included in
+  # the list, so permissions/structure are preserved.
+  # -C MUST precede --files-from: with --files-from=-, the '-' is a positional
+  # argument and any -C after it is silently ignored (tar warns). Anchoring first
+  # keeps seal correct when run from a subdir of the project.
+  seal_filelist "$root" \
+    | tar -cf - --numeric-owner -C "$root" --no-recursion --null --files-from=-
+}
+
+# Core seal: encrypt the project root (EXCEPT .repol/) to .repol/repo.repol using
+# the public key. No passphrase. Atomic temp-rename so a failed seal never
+# clobbers a good blob. Takes the absolute project root.
+do_seal() {
+  local root="$1"
+  [ -f "$root/$PUBFILE" ] || die "no $root/$PUBFILE; not a repol vault."
+  local pub; pub="$(cat "$root/$PUBFILE")"
+  local out="$root/$BLOB"
+  local tmp; tmp="$(mktemp "${out}.XXXXXX.tmp")"
+  trap 'rm -f "$tmp"' RETURN
+
+  note "sealing '$root' (excluding $VAULT/) -> $BLOB (encrypt to $pub)"
+  # Snapshot everything under root EXCEPT the vault itself, anchored at the root
+  # so paths inside are relative (./.git, ./src, ...) and restore cleanly
+  # anywhere. tar_tree() is the ONE definition of what gets sealed; do_seal and
+  # blob_freshness both call it, so the freshness hash always matches what we
+  # encrypted. We hash the PLAINTEXT tar (age ciphertext is nondeterministic, so
+  # the blob itself cannot answer "did the tree change?"). pipefail aborts the
+  # whole thing on any tar/age error before the rename, so a failed seal never
+  # clobbers a good blob.
+  local hashfile; hashfile="$(mktemp "${tmp}.sha.XXXXXX")"
+  trap 'rm -f "$tmp" "$hashfile"' RETURN
+  tar_tree "$root" | sha256sum | cut -d' ' -f1 > "$hashfile"
+  tar_tree "$root" | "$AGE" -r "$pub" -o "$tmp"
+
+  mv -f "$tmp" "$out"
+  mv -f "$hashfile" "$root/$VAULT/.sealhash"
+  trap - RETURN
+  note "ok -> $BLOB ($(du -h "$out" | cut -f1)). (not committed; run 'repol commit' to version it.)"
+}
+
+cmd_seal() {   # -e : rebuild the blob from the live tree. Nothing else.
+  [ "$#" -eq 0 ] || die "seal takes no args."
+  local root; root="$(find_root)" || exit 1
+  do_seal "$root"
+}
+
+cmd_commit() {  # commit the blob AS-IS in the vault git. Does NOT seal.
+  local root; root="$(find_root)" || exit 1
+  [ -f "$root/$BLOB" ] || die "no $BLOB to commit. Run 'repol seal' first."
+
+  # Pass through to the vault's git. With -m we commit non-interactively; without
+  # it, git opens $EDITOR like a normal commit. We `add -A` so a (re)seal that
+  # created or changed repo.repol is staged. If nothing changed, git says so and
+  # we surface that plainly rather than erroring.
+  git -C "$root/$VAULT" add -A
+  if git -C "$root/$VAULT" diff --cached --quiet; then
+    note "nothing to commit: $BLOB is unchanged since the last vault commit."
+    note "(did you mean to 'repol seal' first? sealing and committing are separate.)"
+    return 0
+  fi
+  git -C "$root/$VAULT" commit "$@"
+}
+
+cmd_unlock() {  # -d : restore the tree from the blob OVER the root, sparing .repol/
+  local force=0
+  case "${1:-}" in --force|-f) force=1; shift;; esac
+  [ "$#" -eq 0 ] || die "unlock takes only an optional --force."
+  local root; root="$(find_root)" || exit 1
+  [ -f "$root/$BLOB" ] || die "no $BLOB to unlock."
+  [ -f "$root/$KEYAGE" ] || die "no $KEYAGE; cannot unlock without the key."
+
+  # Refuse to splat over a dirty real tree unless forced: unlock overwrites files
+  # with the blob's versions, which would silently lose uncommitted edits.
+  if [ "$force" -eq 0 ] && command -v git >/dev/null 2>&1 \
+     && git -C "$root" rev-parse --git-dir >/dev/null 2>&1 \
+     && [ -n "$(git -C "$root" status --porcelain 2>/dev/null)" ]; then
+    die "the working tree at $root has uncommitted changes; unlock would overwrite them. Commit/stash, or pass --force."
+  fi
+
+  local keytmp; keytmp="$(unlock_key_interactive "$root/$KEYAGE")"
+
+  # Decrypt+extract into a private staging dir under $TMPDIR (NOT inside root, so
+  # an interrupted unlock can never leave junk in your tree for the next seal to
+  # pick up; NOT beside root either, where the parent might be another repo).
+  # cp -a copies cross-filesystem fine. One trap cleans up both the key tmpfs dir
+  # and the stage on any exit/error.
+  local stage; stage="$(mktemp -d "${TMPDIR:-/tmp}/repol-restore.XXXXXX")"
+  trap 'rm -rf "$(dirname "$keytmp")" "$stage"' RETURN
+  note "unlocking $BLOB -> $root/ (restoring the mirrored tree)"
+  if ! "$AGE" -d -i "$keytmp" -- "$root/$BLOB" | tar -xf - -C "$stage"; then
+    die "decrypt/extract failed (bad key or corrupt blob)."
+  fi
+  rm -rf "$(dirname "$keytmp")"   # key no longer needed; stage stays till copied
+
+  # The archive should not contain .repol/ (seal excludes it), but defend anyway:
+  # never let the restore overwrite the live vault, key, or blob.
+  rm -rf "$stage/$VAULT"
+
+  # Copy staged content over the root. cp -a preserves modes/times; the trailing
+  # /. copies the dir CONTENTS (including dotfiles like .git) into root.
+  cp -a "$stage"/. "$root"/
+  trap - RETURN; rm -rf "$stage"
+  note "ok -> restored into $root/ (your $VAULT/ vault was left untouched)."
+}
+
+# Is the blob stale vs the live tree? Cheap, READ-ONLY: hash the live tar_tree
+# and compare it to the .sealhash marker that do_seal wrote (the plaintext-tar
+# hash of what we last encrypted). Equal => the tree is unchanged since the last
+# seal. We compare PLAINTEXT-tar hashes because age ciphertext is
+# nondeterministic, so the blob itself cannot answer "did the tree change?".
+# Fully non-interactive: no key, no passphrase. If no marker exists yet (e.g. a
+# blob sealed by an older repol), we honestly report "unknown".
+blob_freshness() {  # echoes one of: uptodate | stale | nofile
+  local root="$1"
+  [ -f "$root/$BLOB" ] || { echo nofile; return; }
+  local live cached
+  live="$(tar_tree "$root" 2>/dev/null | sha256sum | cut -d' ' -f1)"
+  local marker="$root/$VAULT/.sealhash"
+  if [ -f "$marker" ]; then
+    cached="$(cat "$marker")"
+    [ "$live" = "$cached" ] && echo uptodate || echo stale
+  else
+    echo unknown
+  fi
+}
+
+cmd_status() {
+  local root; root="$(find_root)" || exit 1
+  echo "repol vault: $root  (work here; blob + git live in $VAULT/)"
+  if [ -f "$root/$BLOB" ]; then
+    echo "  $BLOB:   present ($(du -h "$root/$BLOB"|cut -f1))"
+  else
+    echo "  $BLOB:   MISSING (run 'repol seal')"
+  fi
+  echo "  pub:               $(cat "$root/$PUBFILE")"
+
+  case "$(blob_freshness "$root")" in
+    uptodate) echo "  freshness:         up to date (blob matches the live tree)";;
+    stale)    echo "  freshness:         STALE  (live tree changed since last seal; run 'repol seal')";;
+    nofile)   echo "  freshness:         no blob yet";;
+    *)        echo "  freshness:         unknown (no seal marker yet)";;
+  esac
+
+  # Does your REAL repo ignore the vault?
+  if command -v git >/dev/null 2>&1 && git -C "$root" rev-parse --git-dir >/dev/null 2>&1; then
+    if git -C "$root" check-ignore -q "$VAULT/probe" 2>/dev/null; then
+      echo "  outer ignore:      ok ($VAULT/ is ignored by your real repo)"
+    else
+      echo "  outer ignore:      BROKEN ($VAULT/ NOT ignored -> ciphertext could enter your real repo!)"
+      echo "                     run 'repol gitignore' to fix."
+    fi
+  else
+    echo "  outer ignore:      (no real git repo at $root to check)"
+  fi
+
+  # Vault git tip.
+  if git -C "$root/$VAULT" rev-parse --git-dir >/dev/null 2>&1; then
+    local tip; tip="$(git -C "$root/$VAULT" log -1 --pretty='%h %s (%cr)' 2>/dev/null || true)"
+    if [ -n "$tip" ]; then echo "  vault git:         $tip"; else echo "  vault git:         no commits yet"; fi
+    if git -C "$root/$VAULT" remote | grep -q .; then
+      echo "                     WARNING: the vault has a git remote set. The vault is meant to be local-only."
+    fi
+  fi
+}
+
+# Run git INSIDE the vault (.repol/) from anywhere in the project, e.g.
+#   repol git remote add origin https://.../vault.git
+#   repol git push -u origin master
+#   repol git status / log / show ...
+# This is just `git -C <root>/.repol` with your args. The vault holds only the
+# ciphertext (repo.repol) + the wrapped key + pub, so a remote you add here
+# receives encrypted data, never your plaintext.
+cmd_git() {
+  local root; root="$(find_root)" || exit 1
+  [ "$#" -ge 1 ] || { git -C "$root/$VAULT" status; return; }
+  # Friendly nudge when wiring up a remote: make it explicit what gets pushed.
+  if [ "${1:-}" = "remote" ] && [ "${2:-}" = "add" ]; then
+    note "this remote will receive the ENCRYPTED vault ($BLOB + $KEYAGE + pub), not plaintext."
+  fi
+  git -C "$root/$VAULT" "$@"
+}
+
+cmd_log() {  # shorthand for `repol git log`
+  cmd_git log "$@"
+}
+
+cmd_gitignore() {  # ensure the REAL repo ignores .repol/
+  local root; root="$(find_root)" || exit 1
+  ensure_outer_ignore "$root"
+}
+
+cmd_hook() {
+  local action="${1:-}"
+  local root; root="$(find_root)" || exit 1
+  local hookdir; hookdir="$(git -C "$root" rev-parse --git-path hooks 2>/dev/null)" \
+    || die "no real git repo at $root to hook."
+  # git-path may be relative to root; make it absolute.
+  case "$hookdir" in /*) :;; *) hookdir="$root/$hookdir";; esac
+  local hook="$hookdir/pre-commit"
+  case "$action" in
+    install)
+      cat > "$hook" <<'HOOK'
+#!/usr/bin/env bash
+# repol auto-seal: before each commit to THIS (your real) repo, reseal the live
+# tree into .repol/repo.repol and commit it in the vault, so the encrypted
+# snapshot tracks this commit. Sealing uses only the public key (no passphrase).
+set -euo pipefail
+if [ -d .repol ]; then
+  repol seal
+  repol commit -m "seal: follow $(git rev-parse --short HEAD 2>/dev/null || echo WIP)" || true
+fi
+HOOK
+      chmod +x "$hook"
+      note "installed pre-commit auto-seal hook at $hook"
+      note "now each commit in your real repo reseals + commits the vault."
+      ;;
+    uninstall)
+      rm -f "$hook"; note "removed $hook"
+      ;;
+    *) die "usage: repol hook install|uninstall" ;;
+  esac
+}
+
+# ---- dispatch --------------------------------------------------------------
+
+case "${1:-}" in
+  init)            shift; cmd_init "$@" ;;
+  -e|seal|lock)    shift; cmd_seal "$@" ;;
+  commit|ci)       shift; cmd_commit "$@" ;;
+  -d|unlock|open)  shift; cmd_unlock "$@" ;;
+  status|st)       shift; cmd_status "$@" ;;
+  git)             shift; cmd_git "$@" ;;
+  log)             shift; cmd_log "$@" ;;
+  gitignore|gi)    shift; cmd_gitignore "$@" ;;
+  hook)            shift; cmd_hook "$@" ;;
+  ""|-h|--help|help)
+    sed -n '2,64p' "$0" | sed 's/^# \{0,1\}//'
+    ;;
+  *) die "unknown command '$1'. Try: repol --help" ;;
+esac
