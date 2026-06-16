@@ -1,4 +1,4 @@
-# crypt/ — `repol`: mirror a repo into one encrypted file
+# `repol` (Repo Lock)
 
 `repol` keeps an encrypted mirror of your working tree in a single blob you can
 version offline, while your real repo stays plain and works normally. Built for
