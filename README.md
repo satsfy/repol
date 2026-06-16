@@ -17,11 +17,11 @@ project's `.gitignore` excludes:
 
 ```
 yourproject/                 you edit files here, this is your real repo
-  .git/        REAL history, REAL remote (github, etc.)
+  .git/        REAL history, has not remote
   .gitignore   your ignores + a line ignoring /.repol/
   **/*         your content
   .repol/                    the vault (ignored by your real repo)
-    .git/      OUTER repo: tracks ONLY repo.repol, has NO remote
+    .git/      OUTER repo: tracks ONLY repo.repol, has remote
     repo.repol encrypted tar of the project root EXCEPT .repol/
     key.age    the age key, passphrase-wrapped (committable)
     pub        the public key (not secret)
