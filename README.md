@@ -5,10 +5,6 @@ version offline, while your real repo stays plain and works normally. Built for
 a private repo (with its own git history and remote) that you want snapshotted
 encrypted at rest, without the ciphertext ever entering that repo's history.
 
-The command is wired into both shells (fish + bash) via thin wrappers in
-`desktop_configs/`, so `repol` works from anywhere. The wrappers just call this
-script; the script is the single source of truth.
-
 ## The shape (flat)
 
 You work **directly in the project root** (your real repo). The encrypted
