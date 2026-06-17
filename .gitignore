@@ -1,5 +1,0 @@
-# crypt/ holds the `repol` tool and a legacy/ archive of the old GPG flow.
-#
-# repol operates on OTHER directories (each becomes its own repol repo with a
-# repo.repol there), so nothing it produces lands in this folder. Keep this dir
-# to just the tool + docs.

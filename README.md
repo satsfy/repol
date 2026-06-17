@@ -1,127 +1,101 @@
-# `repol` (Repo Lock)
+# repol — keep one encrypted copy of a repo you can back up anywhere
 
-`repol` keeps an encrypted mirror of your working tree in a single blob you can
-version offline, while your real repo stays plain and works normally. Built for
-a private repo (with its own git history and remote) that you want snapshotted
-encrypted at rest, without the ciphertext ever entering that repo's history.
+You have a private repo. You want a backup that is safe to store anywhere: a
+cheap git host, a USB stick, a folder someone else can see. But you do not want
+your actual code sitting there in the clear.
 
-## The shape (flat)
+> Let Big Tech pay to host your data without reading your code.
 
-You work **directly in the project root** (your real repo). The encrypted
-snapshot and its own local-only git live tucked away in `.repol/`, which your
-project's `.gitignore` excludes:
+`repol` solves that. It keeps an encrypted copy of your whole project in a single
+file. You keep working in your repo exactly like always. When you want a backup,
+you run two short commands and the encrypted file updates. That file is the only
+thing that ever leaves your machine, and it is useless to anyone without your
+passphrase.
 
+- Your real repo stays normal.
+- The encrypted copy rides along beside it.
+- Use simple and safe `age` passphrase encryption at setup.
+- It's non intrusive because the encrypted copy lives in a hidden `.repol/` folder like `.git` or `.jj/`.
+- Restore on any machine by cloning your encryped repo to `.repol/` folder on an empty dir, type your passphrase, and your entire project comes back, history and all.
+
+## Try it in 60 seconds
+
+```sh
+cd yourproject      # any repo, or even a fresh folder
+repol init          # pick a passphrase. done.
+
+# work normally, commit to your real repo like always...
+
+repol seal          # update the encrypted copy from your current files
+repol commit -m ok  # save that copy in repol's own little history
 ```
-yourproject/                 you edit files here, this is your real repo
-  .git/        REAL history, has not remote
-  .gitignore   your ignores + a line ignoring /.repol/
-  **/*         your content
-  .repol/                    the vault (ignored by your real repo)
-    .git/      OUTER repo: tracks ONLY repo.repol, has remote
-    repo.repol encrypted tar of the project root EXCEPT .repol/
-    key.age    the age key, passphrase-wrapped (committable)
-    pub        the public key (not secret)
+
+That is the rhythm: **work, `seal`, `commit`.** `seal` re-encrypts your current
+files. `commit` saves that snapshot. Two steps, on purpose, so you are always in
+control of what gets captured.
+
+## Backing it up somewhere
+
+The encrypted copy has its own private git that starts with no remote, so nothing
+can leak by accident. To back it up, point it at any host and push:
+
+```sh
+repol git remote add origin https://.../yourbackup.git
+repol git push -u origin master
 ```
 
-So `repo.repol` is an encrypted **mirror** of your live tree, including your real
-`.git`. The `.repol/` git repo's only job is to version that blob offline; it
-never gets a remote, so the ciphertext is the only thing that could ever be
-pushed, and only if you give `.repol/` a remote yourself.
+That host now holds an encrypted file and nothing else. No code, no history in
+the clear.
 
-## Sealing and committing are separate
+## Getting it back
 
-Nothing auto-seals, and the two verbs never trigger each other:
+On a new machine, drop the `.repol/` folder into an empty directory and run:
 
-- `repol seal` rebuilds `repo.repol` from the live tree. Touches nothing else.
-- `repol commit` commits `repo.repol` **as it is on disk**. Does not seal.
+```sh
+repol unlock        # one passphrase prompt, then your whole project is restored
+```
 
-So the normal rhythm is two explicit steps. If you `commit` without `seal`ing
-first, you version the previous blob, by design. `repol status` tells you when
-the blob is stale (the live tree changed since the last seal).
+Everything comes back: your files, your real `.git`, your remote. repol refuses
+to overwrite a project that has unsaved changes unless you pass `--force`, so you
+cannot clobber work by accident.
 
 ## Commands
 
 ```sh
-repol init                # turn the current dir into a repol vault (sets pass)
-repol -e | seal           # rebuild .repol/repo.repol from the live tree
-repol commit [-m msg]     # commit repo.repol in the vault (does NOT seal)
-repol -d | unlock [-f]    # restore the tree from repo.repol over the root
-repol status              # blob freshness, vault git tip, ignore health
-repol git ...             # run git inside the vault (.repol/) from anywhere
-repol log [git-log args]  # shorthand for 'repol git log'
-repol gitignore           # ensure your project .gitignore ignores /.repol/
-repol hook install        # reseal + commit the vault on each real commit
+repol init                # set up the current dir (asks for a passphrase)
+repol seal                # update the encrypted copy from your current files
+repol commit [-m msg]     # save the encrypted copy in repol's history
+repol unlock [-f]         # restore your whole project from the encrypted copy
+repol status              # is the copy up to date? is everything ignored right?
+repol git ...             # run git on the encrypted copy (e.g. to add a remote)
+repol log [args]          # shorthand for 'repol git log'
+repol hook install        # auto seal + commit every time you commit your repo
 repol hook uninstall
 ```
 
-`-e`/`seal` and `-d`/`unlock`/`open` are aliases. `repol` runs from any subdir
-of the project, like git.
+`seal` is also `-e`. `unlock` is also `-d` or `open`. Like git, `repol` works
+from any subfolder of your project.
 
-`repol git ...` forwards to the vault's own git, so you manage the encrypted
-snapshot's history without `cd .repol`. To back the vault up to a remote (it
-has none by default), add one and push the ciphertext:
+### Don't want two steps?
 
 ```sh
-repol git remote add origin https://.../yourvault.git
-repol git push -u origin master
+repol hook install
 ```
 
-Only `repo.repol`, `key.age` and `pub` live in the vault, so that remote
-receives encrypted data and the wrapped key, never your plaintext.
+Now every commit in your real repo seals and saves the encrypted copy for you.
+You go back to a normal one-step workflow and the backup just keeps up.
 
-## Typical flow
+## How it stays safe (the short version)
 
-```sh
-cd yourproject              # an existing repo, or a fresh dir
-repol init                  # creates .repol/, ignores it in your repo, first seal
-#   ... work directly in yourproject/, commit to your real repo as usual ...
-repol seal                  # snapshot the live tree -> .repol/repo.repol
-repol commit -m "snapshot"  # version that blob in the vault's own git
-```
-
-`repol unlock` is the **restore** path: on a fresh machine, copy the `.repol/`
-vault into an empty project dir and run `repol unlock` to rebuild the full tree
-(content + your real `.git` + its remote) from the blob. It refuses to overwrite
-a dirty tree unless you pass `--force`, and never touches `.repol/` itself.
-
-With the hook installed (`repol hook install`), every commit in your real repo
-reseals and commits the vault for you, so the encrypted snapshot follows along.
-
-## Why age + a passphrase-wrapped keyfile
-
-- A per-repo age X25519 identity is generated at `init` and stored **encrypted
-  under your passphrase** as `key.age` (a standard age scrypt file, safe to
-  commit). The matching public key sits in `.repol/pub`.
-- **Sealing needs only the public key**, so `repol -e` and the commit hook run
-  with **no passphrase and no prompt**. That is what makes auto-seal-on-commit
-  possible.
-- **Unlocking needs the private key**, so `repol -d` decrypts `key.age` with
-  your passphrase (one prompt), uses the key, then shreds the plaintext key.
-- Net effect: one passphrase, nothing plaintext-secret committed, and a hook
-  that just works. (age passphrase mode alone cannot do non-interactive, which
-  is why the keyfile indirection exists.)
-
-## Safety properties
-
-- `-e` seals to a temp file and atomically renames; `set -o pipefail` aborts on
-  any tar/age error, so a failed seal never clobbers a good `repo.repol`. The
-  seal always excludes `.repol/`, so the vault is never sealed into itself.
-- `-d` decrypts and extracts into a temp dir under `$TMPDIR` first (never inside
-  your tree), then copies over the root, and **refuses to overwrite a dirty
-  working tree** unless you pass `--force`. It never touches `.repol/`, so the
-  vault, key and blob survive a restore intact.
-- `init` always writes a `.gitignore` containing `/.repol/` (creating it if
-  absent), so the ciphertext vault can never slip into your real repo, even
-  before that repo has any commits.
-- `init` does the failure-prone key step entirely in a temp dir, so cancelling
-  the passphrase leaves nothing half-built.
-- A wrong passphrase on `-d` restores nothing and leaves no stray temp dirs, and
-  the decrypted private key only ever lives on tmpfs (`/dev/shm`), never disk.
-- `status` reports the blob as **stale** when the live tree has changed since the
-  last seal, comparing plaintext-tar hashes (age ciphertext is nondeterministic),
-  fully offline with no key or passphrase.
-
-## Requirements
-
-`age` and `age-keygen` on PATH (or `/usr/bin/`). On NixOS they come from the
-`age` package now in `modules/workstation.nix`.
+- The encrypted copy lives in `.repol/`, which `init` adds to your `.gitignore`
+  immediately. So the ciphertext can never slip into your real repo, even before
+  your repo has a single commit.
+- Encryption uses [age](https://age-encryption.org). At setup repol makes a key
+  for this repo and locks it with your passphrase. Only the locked key gets
+  saved, never anything readable.
+- Sealing only needs the public half of the key, so it never prompts you. That is
+  what lets the commit hook run silently. Unlocking needs your passphrase, and
+  the unlocked key only ever lives in memory, never on disk.
+- Sealing writes to a temp file and swaps it in only if it fully succeeds, so a
+  failed seal can never corrupt a good backup. The encrypted copy never includes
+  itself.
