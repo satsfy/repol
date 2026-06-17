@@ -1,10 +1,12 @@
-# repol — keep one encrypted copy of a repo you can back up anywhere
+# Repo Lock
+
+Keep one encrypted copy of a repo you can back up anywhere
+
+> Let Big Tech pay to host your data without reading your code.
 
 You have a private repo. You want a backup that is safe to store anywhere: a
 cheap git host, a USB stick, a folder someone else can see. But you do not want
 your actual code sitting there in the clear.
-
-> Let Big Tech pay to host your data without reading your code.
 
 `repol` solves that. It keeps an encrypted copy of your whole project in a single
 file. You keep working in your repo exactly like always. When you want a backup,
