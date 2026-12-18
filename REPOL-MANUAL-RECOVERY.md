@@ -9,7 +9,10 @@ break-glass playbook for when you have the vault but not the script.
 A `.repol/` directory with:
 
 - `repo.repol` -- the encrypted snapshot. It is `age( tar(your whole tree) )`,
-  encrypted TO the public key (an age `X25519` file).
+  encrypted TO the public key (an age `X25519` file). A big vault may instead be
+  stored as parts `repo.repol.part000`, `repo.repol.part001`, ... (so no single
+  file trips a host's 100 MiB limit). They concatenate back into exactly that one
+  `age` stream; see "If the snapshot is split into parts" below.
 - `key.age`    -- the private age identity, wrapped under YOUR PASSPHRASE
   (an age `scrypt` file). You decrypt this with the passphrase you set at `init`.
 - `pub`        -- the public key. Not secret. Only needed if you want to re-seal.
@@ -43,6 +46,24 @@ That restores everything that was sealed, INCLUDING the real `.git`, so your nor
 repo (with its real remote) comes back too. The snapshot never contains `.repol/`
 itself, so your vault is left alone.
 
+### If the snapshot is split into parts
+
+If `.repol/` holds `repo.repol.part000`, `repo.repol.part001`, ... instead of a
+single `repo.repol`, just rejoin them before decrypting. The parts are zero-padded,
+so a plain `cat` of the glob feeds `age` the bytes in the right order. Everything
+else is identical:
+
+```bash
+age -d -o /dev/shm/repol.key .repol/key.age
+cat .repol/repo.repol.part* | age -d -i /dev/shm/repol.key | tar -xf - -C .
+rm -f /dev/shm/repol.key
+```
+
+Sanity check before trusting it: `cat .repol/repo.repol.part* | head -c 60` should
+start with `age-encryption.org/v1` then `-> X25519`, same header as an unsplit
+`repo.repol`. (The `repol` script's `unlock` does this rejoin for you; this is only
+for the no-script break-glass case.)
+
 ### Restore into an empty dir instead (safer, non-destructive)
 
 If you don't want to splat over an existing tree, extract into a fresh dir and look
@@ -72,7 +93,10 @@ version, check that blob out first, then decrypt it the same way:
 ```bash
 cd .repol
 git log --oneline                 # find the commit you want
-git show <commit>:repo.repol > /tmp/old.repol
+git show <commit>:repo.repol > /tmp/old.repol        # if that commit stored a monolith
+# ...or, if that commit stored parts, rejoin them in order:
+#   for p in $(git ls-tree --name-only <commit> | grep '^repo.repol.part' | sort); do \
+#     git show "<commit>:$p"; done > /tmp/old.repol
 cd ..
 age -d -o /dev/shm/repol.key .repol/key.age
 age -d -i /dev/shm/repol.key /tmp/old.repol | tar -xf - -C ~/restored

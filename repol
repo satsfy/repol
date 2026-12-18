@@ -36,6 +36,12 @@
 #     plaintext key. The decrypted key is written only to RAM-backed tmpfs
 #     (/dev/shm or /run/user/$UID), never to disk.
 #
+# Large repos (auto, no flags): when a sealed blob would exceed ~95 MiB it is
+# stored as parts (.repol/repo.repol.partNNN, ~90 MiB each) that the vault git
+# tracks instead of one >100 MiB file -- hosts like GitHub reject anything bigger.
+# 'unlock' rejoins the parts transparently, so backing up a big repo needs no
+# extra step from you.
+#
 # Usage:
 #   repol init                 turn the current dir into a repol vault (sets pass)
 #   repol -e|seal              rebuild .repol/repo.repol from the live tree
@@ -80,6 +86,70 @@ REPOLIGNORE=".repolignore"
 
 die()  { echo "repol: $*" >&2; exit 1; }
 note() { echo "repol: $*" >&2; }
+
+# ---- chunked blob storage --------------------------------------------------
+#
+# GitHub (and most hosts) reject any single file over 100 MiB, which is exactly
+# what breaks 'repol git push' once a vault gets big. So when a fresh seal would
+# exceed SPLIT_AT_BYTES we store the ciphertext as fixed-size parts
+# (repo.repol.part000, .part001, ...) and let the vault git track those instead of
+# the monolith. Zero-padded numeric suffixes mean lexical order == byte order, so
+# rejoining is a plain in-order 'cat'. unlock/status/freshness all go through
+# blob_present / blob_cat / blob_parts and never care which form is on disk.
+# Exactly ONE form exists after a seal (writing parts clears any old monolith and
+# vice versa), so nothing downstream has to reconcile both. Fully automatic.
+CHUNK_BYTES=$((90*1024*1024))    # 90 MiB per part: safely under the 100 MiB ceiling
+SPLIT_AT_BYTES=$((95*1024*1024)) # split once a blob would exceed this
+
+# List the parts of a split blob, one per line, in join order. Empty => no parts.
+# Names are fixed (repo.repol.partNNN), so a plain newline list is safe to read.
+blob_parts() {
+  local root="$1"
+  find "$root/$VAULT" -maxdepth 1 -type f -name "$(basename "$BLOB").part*" 2>/dev/null \
+    | LC_ALL=C sort
+}
+
+# Is a sealed blob present at all, monolithic OR split? Replaces the old bare
+# '[ -f "$BLOB" ]' checks so every caller treats a split blob as present.
+blob_present() {
+  local root="$1"
+  [ -f "$root/$BLOB" ] && return 0
+  [ -n "$(blob_parts "$root")" ]
+}
+
+# Stream the ciphertext to stdout regardless of storage form: the monolith as-is,
+# or every part concatenated in order. The single reader unlock (and any manual
+# path) uses, so the split is invisible above this line.
+blob_cat() {
+  local root="$1" p
+  if [ -f "$root/$BLOB" ]; then
+    cat -- "$root/$BLOB"; return
+  fi
+  blob_parts "$root" | while IFS= read -r p; do cat -- "$p"; done
+}
+
+# Remove every on-disk form of the blob (monolith and any parts). do_seal calls
+# this right before writing the new form so stale artifacts from a previous seal
+# (e.g. leftover high-numbered parts after the tree shrank) never linger and get
+# committed.
+clear_blob() {
+  local root="$1" p
+  rm -f -- "$root/$BLOB"
+  blob_parts "$root" | while IFS= read -r p; do rm -f -- "$p"; done
+}
+
+# Total on-disk size of the blob (monolith, or the sum of parts), human readable.
+blob_human() {
+  local root="$1" total=0 p
+  if [ -f "$root/$BLOB" ]; then
+    total="$(stat -c%s "$root/$BLOB")"
+  else
+    while IFS= read -r p; do
+      [ -n "$p" ] && total=$((total + $(stat -c%s "$p")))
+    done < <(blob_parts "$root")
+  fi
+  numfmt --to=iec "$total" 2>/dev/null || echo "${total}B"
+}
 
 find_age() {
   command -v age >/dev/null 2>&1 && { command -v age; return; }
@@ -317,10 +387,31 @@ do_seal() {
   tar_tree "$root" | sha256sum | cut -d' ' -f1 > "$hashfile"
   tar_tree "$root" | "$AGE" -r "$pub" -o "$tmp"
 
-  mv -f "$tmp" "$out"
-  mv -f "$hashfile" "$root/$VAULT/.sealhash"
-  trap - RETURN
-  note "ok -> $BLOB ($(du -h "$out" | cut -f1)). (not committed; run 'repol commit' to version it.)"
+  # Store the ciphertext as one file, or as GitHub-safe parts when it would exceed
+  # the host's per-file ceiling (see the chunked-blob helpers up top). We build the
+  # parts in a sibling staging dir and only swap them in once split has FULLY
+  # succeeded, so the "a failed seal never clobbers a good blob" guarantee holds for
+  # the split path too (the old blob/parts survive until the new set is complete).
+  local size; size="$(stat -c%s "$tmp")"
+  if [ "$size" -gt "$SPLIT_AT_BYTES" ]; then
+    local pstage; pstage="$(mktemp -d "${out}.parts.XXXXXX")"
+    trap 'rm -f "$tmp" "$hashfile"; rm -rf "$pstage"' RETURN
+    split -b "$CHUNK_BYTES" -d -a 3 -- "$tmp" "$pstage/$(basename "$BLOB").part"
+    clear_blob "$root"               # drop the old monolith/parts, now superseded
+    mv -f "$pstage"/* "$root/$VAULT"/ # local renames: instant, same filesystem
+    rmdir "$pstage"; rm -f "$tmp"
+    mv -f "$hashfile" "$root/$VAULT/.sealhash"
+    trap - RETURN
+    local n; n="$(blob_parts "$root" | grep -c . || true)"
+    note "ok -> $BLOB split into $n parts (~$((CHUNK_BYTES/1024/1024)) MiB each, $(blob_human "$root") total) so no single file trips the 100 MiB host limit."
+    note "(not committed; run 'repol commit' to version it.)"
+  else
+    clear_blob "$root"
+    mv -f "$tmp" "$out"
+    mv -f "$hashfile" "$root/$VAULT/.sealhash"
+    trap - RETURN
+    note "ok -> $BLOB ($(du -h "$out" | cut -f1)). (not committed; run 'repol commit' to version it.)"
+  fi
 }
 
 cmd_seal() {   # -e : rebuild the blob from the live tree. Nothing else.
@@ -331,7 +422,7 @@ cmd_seal() {   # -e : rebuild the blob from the live tree. Nothing else.
 
 cmd_commit() {  # commit the blob AS-IS in the vault git. Does NOT seal.
   local root; root="$(find_root)" || exit 1
-  [ -f "$root/$BLOB" ] || die "no $BLOB to commit. Run 'repol seal' first."
+  blob_present "$root" || die "no sealed blob to commit. Run 'repol seal' first."
 
   # Pass through to the vault's git. With -m we commit non-interactively; without
   # it, git opens $EDITOR like a normal commit. We `add -A` so a (re)seal that
@@ -351,7 +442,7 @@ cmd_unlock() {  # -d : restore the tree from the blob OVER the root, sparing .re
   case "${1:-}" in --force|-f) force=1; shift;; esac
   [ "$#" -eq 0 ] || die "unlock takes only an optional --force."
   local root; root="$(find_root)" || exit 1
-  [ -f "$root/$BLOB" ] || die "no $BLOB to unlock."
+  blob_present "$root" || die "no sealed blob to unlock."
   [ -f "$root/$KEYAGE" ] || die "no $KEYAGE; cannot unlock without the key."
 
   # Refuse to splat over a dirty real tree unless forced: unlock overwrites files
@@ -372,7 +463,9 @@ cmd_unlock() {  # -d : restore the tree from the blob OVER the root, sparing .re
   local stage; stage="$(mktemp -d "${TMPDIR:-/tmp}/repol-restore.XXXXXX")"
   trap 'rm -rf "$(dirname "$keytmp")" "$stage"' RETURN
   note "unlocking $BLOB -> $root/ (restoring the mirrored tree)"
-  if ! "$AGE" -d -i "$keytmp" -- "$root/$BLOB" | tar -xf - -C "$stage"; then
+  # blob_cat streams the monolith or rejoins the parts in order, so unlock is
+  # identical whether or not the blob was split. age reads the ciphertext on stdin.
+  if ! blob_cat "$root" | "$AGE" -d -i "$keytmp" | tar -xf - -C "$stage"; then
     die "decrypt/extract failed (bad key or corrupt blob)."
   fi
   rm -rf "$(dirname "$keytmp")"   # key no longer needed; stage stays till copied
@@ -397,7 +490,7 @@ cmd_unlock() {  # -d : restore the tree from the blob OVER the root, sparing .re
 # blob sealed by an older repol), we honestly report "unknown".
 blob_freshness() {  # echoes one of: uptodate | stale | nofile
   local root="$1"
-  [ -f "$root/$BLOB" ] || { echo nofile; return; }
+  blob_present "$root" || { echo nofile; return; }
   local live cached
   live="$(tar_tree "$root" 2>/dev/null | sha256sum | cut -d' ' -f1)"
   local marker="$root/$VAULT/.sealhash"
@@ -412,8 +505,13 @@ blob_freshness() {  # echoes one of: uptodate | stale | nofile
 cmd_status() {
   local root; root="$(find_root)" || exit 1
   echo "repol vault: $root  (work here; blob + git live in $VAULT/)"
-  if [ -f "$root/$BLOB" ]; then
-    echo "  $BLOB:   present ($(du -h "$root/$BLOB"|cut -f1))"
+  if blob_present "$root"; then
+    local np; np="$(blob_parts "$root" | grep -c . || true)"
+    if [ "$np" -gt 0 ]; then
+      echo "  $BLOB:   present, split into $np GitHub-safe parts ($(blob_human "$root") total)"
+    else
+      echo "  $BLOB:   present ($(blob_human "$root"))"
+    fi
   else
     echo "  $BLOB:   MISSING (run 'repol seal')"
   fi
@@ -519,7 +617,7 @@ case "${1:-}" in
   gitignore|gi)    shift; cmd_gitignore "$@" ;;
   hook)            shift; cmd_hook "$@" ;;
   ""|-h|--help|help)
-    sed -n '2,64p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,70p' "$0" | sed 's/^# \{0,1\}//'
     ;;
   *) die "unknown command '$1'. Try: repol --help" ;;
 esac

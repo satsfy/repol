@@ -49,6 +49,14 @@ repol git push -u origin master
 That host now holds an encrypted file and nothing else. No code, no history in
 the clear.
 
+### Big repos just work
+
+Hosts like GitHub reject any single file over 100 MiB. When your encrypted copy
+grows past that, `seal` automatically stores it as ~90 MiB parts
+(`repo.repol.part000`, `repo.repol.part001`, ...) instead of one oversized file,
+so the push goes through. `unlock` rejoins them for you. You do nothing different,
+and `repol status` tells you when a copy is stored as parts.
+
 ## Getting it back
 
 On a new machine, drop the `.repol/` folder into an empty directory and run:
