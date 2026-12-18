@@ -50,6 +50,9 @@
 #                              the fresh-machine / restore path (prompts once)
 #   repol status               blob freshness, vault git tip, ignore health
 #
+# REPOL_PASSPHRASE in the environment answers the passphrase prompt of init and
+# unlock, for scripts and agents. It needs age-plugin-batchpass (age 1.3+).
+#
 # Optional .repolignore at the project root: an EXCLUDE list for SEALING, with
 # gitignore SEMANTICS (anchoring, !negation, trailing-slash = dir) but read as the
 # ONLY ignore source. This is NOT your .gitignore: repol ignores .gitignore so the
@@ -192,12 +195,38 @@ secure_tmpdir() {
   d="$(mktemp -d)"; chmod 700 "$d"; printf '%s' "$d"
 }
 
+# With REPOL_PASSPHRASE set, age takes the passphrase from it through its
+# batchpass plugin and never opens the tty, so init and unlock run from a script
+# or an agent. The plugin ships with age 1.3 and writes the same scrypt file the
+# prompt does, so a vault made one way opens the other way.
+batch_pass() {
+  [ -n "${REPOL_PASSPHRASE:-}" ] || return 1
+  command -v age-plugin-batchpass >/dev/null 2>&1 \
+    || die "REPOL_PASSPHRASE is set but 'age-plugin-batchpass' is not on PATH (it comes with age 1.3 or later)."
+}
+
+# Wrap the private key under the passphrase: plaintext key in $1, key.age in $2.
+wrap_key() {
+  if batch_pass; then
+    AGE_PASSPHRASE="$REPOL_PASSPHRASE" "$AGE" -e -j batchpass -o "$2" "$1"
+  else
+    note "set a passphrase to protect this repo's key (age will ask twice):"
+    "$AGE" -p -o "$2" "$1"
+  fi
+}
+
 # Decrypt key.age -> a private temp file on tmpfs. Echoes the temp path; caller
 # removes the whole dir. age -d on a passphrase-encrypted file reads the
-# passphrase straight from the tty and prompts once.
+# passphrase straight from the tty and prompts once, unless REPOL_PASSPHRASE
+# holds it.
 unlock_key_interactive() {
-  local keyage="$1" dir tmp; dir="$(secure_tmpdir)"; tmp="$dir/key.txt"
-  if ! "$AGE" -d -o "$tmp" "$keyage"; then
+  local keyage="$1" dir tmp ok=0; dir="$(secure_tmpdir)"; tmp="$dir/key.txt"
+  if batch_pass; then
+    AGE_PASSPHRASE="$REPOL_PASSPHRASE" "$AGE" -d -j batchpass -o "$tmp" "$keyage" || ok=1
+  else
+    "$AGE" -d -o "$tmp" "$keyage" || ok=1
+  fi
+  if [ "$ok" -ne 0 ]; then
     rm -rf "$dir"; die "could not decrypt $keyage (wrong passphrase?)"
   fi
   printf '%s' "$tmp"
@@ -251,8 +280,7 @@ cmd_init() {
 
   "$kg" -o "$keydir/key.txt" 2>/dev/null
   "$kg" -y "$keydir/key.txt" > "$stage/pub"
-  note "set a passphrase to protect this repo's key (age will ask twice):"
-  "$AGE" -p -o "$stage/key.age" "$keydir/key.txt"   # fail here => trap cleans up
+  wrap_key "$keydir/key.txt" "$stage/key.age"   # fail here => trap cleans up
   rm -rf "$keydir"
 
   # The vault's own git (local-only, versions just the blob). An inner .gitignore
@@ -617,7 +645,7 @@ case "${1:-}" in
   gitignore|gi)    shift; cmd_gitignore "$@" ;;
   hook)            shift; cmd_hook "$@" ;;
   ""|-h|--help|help)
-    sed -n '2,70p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,73p' "$0" | sed 's/^# \{0,1\}//'
     ;;
   *) die "unknown command '$1'. Try: repol --help" ;;
 esac

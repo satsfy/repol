@@ -69,6 +69,19 @@ Everything comes back: your files, your real `.git`, your remote. repol refuses
 to overwrite a project that has unsaved changes unless you pass `--force`, so you
 cannot clobber work by accident.
 
+## Without a terminal
+
+`init` and `unlock` ask for the passphrase on the terminal. A script or an agent
+has no terminal, so put it in `REPOL_PASSPHRASE` and nothing is asked:
+
+```sh
+REPOL_PASSPHRASE='...' repol init
+REPOL_PASSPHRASE='...' repol unlock
+```
+
+This goes through `age-plugin-batchpass`, which comes with age 1.3 and later. A
+vault made this way opens with the prompt too, and the other way around.
+
 ## Commands
 
 ```sh
