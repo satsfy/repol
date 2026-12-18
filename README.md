@@ -42,9 +42,11 @@ The encrypted copy has its own private git that starts with no remote, so nothin
 can leak by accident. To back it up, point it at any host and push:
 
 ```sh
-repol git remote add origin https://.../yourbackup.git
-repol git push -u origin master
+repol push https://.../yourbackup.git   # the first time
+repol push                              # every time after
 ```
+
+`push` seals when your files changed, commits and pushes, in one step.
 
 That host now holds an encrypted file and nothing else. No code, no history in
 the clear.
@@ -88,6 +90,7 @@ vault made this way opens with the prompt too, and the other way around.
 repol init                # set up the current dir (asks for a passphrase)
 repol seal                # update the encrypted copy from your current files
 repol commit [-m msg]     # save the encrypted copy in repol's history
+repol push [-m msg] [url] # seal if needed, commit and push the encrypted copy
 repol unlock [-f]         # restore your whole project from the encrypted copy
 repol status              # is the copy up to date? is everything ignored right?
 repol git ...             # run git on the encrypted copy (e.g. to add a remote)

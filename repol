@@ -46,6 +46,8 @@
 #   repol init                 turn the current dir into a repol vault (sets pass)
 #   repol -e|seal              rebuild .repol/repo.repol from the live tree
 #   repol commit [-m msg]      commit repo.repol in .repol/ (does NOT seal)
+#   repol push [-m msg] [url]  seal if the tree changed, commit and git push the
+#                              vault. Give the url the first time
 #   repol -d|unlock [--force]  restore the tree from repo.repol over the root;
 #                              the fresh-machine / restore path (prompts once)
 #   repol status               blob freshness, vault git tip, ignore health
@@ -465,6 +467,33 @@ cmd_commit() {  # commit the blob AS-IS in the vault git. Does NOT seal.
   git -C "$root/$VAULT" commit "$@"
 }
 
+cmd_push() {  # seal if stale + commit + git push: the whole backup in one step
+  local msg="seal" url=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -m) [ "$#" -ge 2 ] || die "-m needs a message."; msg="$2"; shift 2 ;;
+      -*) die "usage: repol push [-m msg] [url]" ;;
+      *)  [ -z "$url" ] || die "usage: repol push [-m msg] [url]"; url="$1"; shift ;;
+    esac
+  done
+  local root; root="$(find_root)" || exit 1
+  local vault="$root/$VAULT" have
+  have="$(git -C "$vault" remote get-url origin 2>/dev/null || true)"
+  if [ -n "$url" ] && [ -n "$have" ] && [ "$url" != "$have" ]; then
+    die "the vault already pushes to $have. Change it with 'repol git remote set-url origin <url>'."
+  fi
+  [ -n "$url$have" ] || die "the vault has no remote yet. The first time, give one: repol push <url>"
+
+  # age output is random, so a reseal of an unchanged tree would still make a
+  # new blob and a new commit. Seal only when the tree moved.
+  [ "$(blob_freshness "$root")" = uptodate ] || do_seal "$root"
+  git -C "$vault" add -A
+  git -C "$vault" diff --cached --quiet || git -C "$vault" commit -q -m "$msg"
+  [ -n "$have" ] || git -C "$vault" remote add origin "$url"
+  note "pushing the ENCRYPTED vault ($BLOB + $KEYAGE + pub) to ${have:-$url}"
+  git -C "$vault" push -u origin HEAD
+}
+
 cmd_unlock() {  # -d : restore the tree from the blob OVER the root, sparing .repol/
   local force=0
   case "${1:-}" in --force|-f) force=1; shift;; esac
@@ -568,9 +597,8 @@ cmd_status() {
   if git -C "$root/$VAULT" rev-parse --git-dir >/dev/null 2>&1; then
     local tip; tip="$(git -C "$root/$VAULT" log -1 --pretty='%h %s (%cr)' 2>/dev/null || true)"
     if [ -n "$tip" ]; then echo "  vault git:         $tip"; else echo "  vault git:         no commits yet"; fi
-    if git -C "$root/$VAULT" remote | grep -q .; then
-      echo "                     WARNING: the vault has a git remote set. The vault is meant to be local-only."
-    fi
+    local remote; remote="$(git -C "$root/$VAULT" remote get-url origin 2>/dev/null || true)"
+    [ -z "$remote" ] || echo "  vault remote:      $remote (receives the encrypted vault only)"
   fi
 }
 
@@ -638,6 +666,7 @@ case "${1:-}" in
   init)            shift; cmd_init "$@" ;;
   -e|seal|lock)    shift; cmd_seal "$@" ;;
   commit|ci)       shift; cmd_commit "$@" ;;
+  push)            shift; cmd_push "$@" ;;
   -d|unlock|open)  shift; cmd_unlock "$@" ;;
   status|st)       shift; cmd_status "$@" ;;
   git)             shift; cmd_git "$@" ;;
@@ -645,7 +674,7 @@ case "${1:-}" in
   gitignore|gi)    shift; cmd_gitignore "$@" ;;
   hook)            shift; cmd_hook "$@" ;;
   ""|-h|--help|help)
-    sed -n '2,73p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,75p' "$0" | sed 's/^# \{0,1\}//'
     ;;
   *) die "unknown command '$1'. Try: repol --help" ;;
 esac
