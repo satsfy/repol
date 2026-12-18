@@ -42,12 +42,22 @@ The encrypted copy has its own private git that starts with no remote, so nothin
 can leak by accident. To back it up, point it at any host and push:
 
 ```sh
-repol git remote add origin https://.../yourbackup.git
-repol git push -u origin master
+repol push https://.../yourbackup.git   # the first time
+repol push                              # every time after
 ```
+
+`push` seals when your files changed, commits and pushes, in one step.
 
 That host now holds an encrypted file and nothing else. No code, no history in
 the clear.
+
+### Big repos just work
+
+Hosts like GitHub reject any single file over 100 MiB. When your encrypted copy
+grows past that, `seal` automatically stores it as ~90 MiB parts
+(`repo.repol.part000`, `repo.repol.part001`, ...) instead of one oversized file,
+so the push goes through. `unlock` rejoins them for you. You do nothing different,
+and `repol status` tells you when a copy is stored as parts.
 
 ## Getting it back
 
@@ -61,12 +71,26 @@ Everything comes back: your files, your real `.git`, your remote. repol refuses
 to overwrite a project that has unsaved changes unless you pass `--force`, so you
 cannot clobber work by accident.
 
+## Without a terminal
+
+`init` and `unlock` ask for the passphrase on the terminal. A script or an agent
+has no terminal, so put it in `REPOL_PASSPHRASE` and nothing is asked:
+
+```sh
+REPOL_PASSPHRASE='...' repol init
+REPOL_PASSPHRASE='...' repol unlock
+```
+
+This goes through `age-plugin-batchpass`, which comes with age 1.3 and later. A
+vault made this way opens with the prompt too, and the other way around.
+
 ## Commands
 
 ```sh
 repol init                # set up the current dir (asks for a passphrase)
 repol seal                # update the encrypted copy from your current files
 repol commit [-m msg]     # save the encrypted copy in repol's history
+repol push [-m msg] [url] # seal if needed, commit and push the encrypted copy
 repol unlock [-f]         # restore your whole project from the encrypted copy
 repol status              # is the copy up to date? is everything ignored right?
 repol git ...             # run git on the encrypted copy (e.g. to add a remote)
